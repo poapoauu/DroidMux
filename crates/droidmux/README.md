@@ -21,6 +21,26 @@ transport state, reconnect policy, stream flow-control credit, or operation limi
 The facade is feature-gated, and the lower-level `droidmux-*` crates can also be used directly.
 The protocol stack has no GUI, database, or desktop application dependency.
 
+## Existing ADB Server
+
+For devices that reject a second physical connection, reuse the transport held by an existing local ADB Server. This does not launch `adb` or start/stop/disconnect the server:
+
+```rust,no_run
+# async fn example() -> Result<(), Box<dyn std::error::Error>> {
+use droidmux::client::{AdbClient, server::list_devices};
+let address = "127.0.0.1:5037".parse()?;
+let devices = list_devices(address).await?;
+if let Some(device) = devices.iter().find(|d| d.state == "device") {
+    let client = AdbClient::connect_server(address, &device.serial).await?;
+    // Existing Shell, Sync, screenshot, and control APIs accept this client.
+    client.close().await?; // Closes only this client's service sockets.
+}
+# Ok(())
+# }
+```
+
+Only loopback servers are accepted. The server must expose `transport_id`; offline/unauthorized devices return an error. Each service uses its own Smart Socket stream and bounded buffers. A two-second status poll detects device loss; callers explicitly reconnect after server/device loss. Protocol version and payload limit on server clients describe the SDK stream interface, rather than a directly negotiated device connection.
+
 ## Capabilities
 
 - ADB 1.0.0/1.0.1 framing and RSA-2048 host authentication with multiple saved keys.

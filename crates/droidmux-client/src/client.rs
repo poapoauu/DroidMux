@@ -101,7 +101,8 @@ pub enum ConnectionState {
 
 /// An authenticated ADB client that multiplexes logical service streams.
 pub struct AdbClient {
-    session: SessionHandle,
+    session: Option<SessionHandle>,
+    server: Option<Arc<crate::server::ServerSession>>,
     protocol_version: u32,
     max_payload: usize,
     device_banner: String,
@@ -366,7 +367,8 @@ impl AdbClient {
             reconnect,
         );
         Ok(Self {
-            session,
+            session: Some(session),
+            server: None,
             protocol_version: connection.protocol_version,
             max_payload: connection.max_payload,
             device_banner: connection.device_banner,
@@ -404,12 +406,19 @@ impl AdbClient {
         }
         self.ensure_connected()?;
 
+        if let Some(server) = &self.server {
+            return server.open(service).await;
+        }
+        let session = self
+            .session
+            .as_ref()
+            .ok_or_else(|| self.current_session_error())?;
         let mut payload = Vec::with_capacity(payload_len);
         payload.extend_from_slice(service.as_bytes());
         payload.push(0);
 
         let (response_sender, response_receiver) = oneshot::channel();
-        self.session
+        session
             .commands
             .send(SessionCommand::Open {
                 service: Bytes::from(payload),
@@ -421,14 +430,14 @@ impl AdbClient {
         let opened = response_receiver
             .await
             .unwrap_or_else(|_| Err(self.current_session_error()))?;
-        Ok(AdbStream::new(
+        Ok(AdbStream::native(crate::native_stream::NativeStream::new(
             service.to_owned(),
             self.max_payload,
-            self.session.burst_mode,
-            self.session.commands.clone(),
-            self.session.controls.clone(),
+            session.burst_mode,
+            session.commands.clone(),
+            session.controls.clone(),
             opened,
-        ))
+        )))
     }
 
     /// Opens the raw Android Binder Bridge service.
@@ -879,7 +888,13 @@ impl AdbClient {
     /// Returns the current connection state.
     #[must_use]
     pub fn state(&self) -> ConnectionState {
-        match &*self.session.status.borrow() {
+        if let Some(server) = &self.server {
+            return server.state();
+        }
+        let Some(session) = &self.session else {
+            return ConnectionState::Closed;
+        };
+        match &*session.status.borrow() {
             SessionStatus::Connected => ConnectionState::Connected,
             SessionStatus::Reconnecting => ConnectionState::Reconnecting,
             SessionStatus::Closed | SessionStatus::Disconnected(_) => ConnectionState::Closed,
@@ -929,18 +944,25 @@ impl AdbClient {
     ///
     /// Returns a transport error if the first shutdown attempt fails.
     pub async fn close(&self) -> Result<(), AdbClientError> {
-        match &*self.session.status.borrow() {
+        if let Some(server) = &self.server {
+            server.close();
+            return Ok(());
+        }
+        let session = self
+            .session
+            .as_ref()
+            .ok_or_else(|| self.current_session_error())?;
+        match &*session.status.borrow() {
             SessionStatus::Closed => return Ok(()),
             SessionStatus::Disconnected(reason) => {
                 return Err(AdbClientError::SessionClosed {
                     reason: reason.clone(),
                 });
             }
-            SessionStatus::Connected | SessionStatus::Reconnecting => {}
+            _ => {}
         }
-
         let (response_sender, response_receiver) = oneshot::channel();
-        self.session
+        session
             .controls
             .send(SessionControl::CloseSession {
                 response: response_sender,
@@ -950,24 +972,45 @@ impl AdbClient {
             .await
             .unwrap_or_else(|_| Err(self.current_session_error()))
     }
-
     fn ensure_connected(&self) -> Result<(), AdbClientError> {
-        if matches!(*self.session.status.borrow(), SessionStatus::Connected) {
+        if self.state() == ConnectionState::Connected {
             Ok(())
         } else {
             Err(self.current_session_error())
         }
     }
-
     fn current_session_error(&self) -> AdbClientError {
         AdbClientError::SessionClosed {
             reason: self
                 .session
-                .status
-                .borrow()
-                .closure_reason()
-                .unwrap_or_else(|| "session task stopped".to_owned()),
+                .as_ref()
+                .and_then(|s| s.status.borrow().closure_reason())
+                .unwrap_or_else(|| "ADB session closed".to_owned()),
         }
+    }
+    /// Reuses a device already connected to an existing ADB server. Never starts a server.
+    ///
+    /// # Errors
+    /// Returns an error for an unavailable server, offline/unauthorized device,
+    /// unsupported server, or failed feature negotiation.
+    pub async fn connect_server(
+        address: std::net::SocketAddr,
+        serial: &str,
+    ) -> Result<Self, AdbClientError> {
+        let (server, features) = crate::server::ServerSession::connect(address, serial).await?;
+        let features = features
+            .into_iter()
+            .filter(|f| HOST_FEATURES.contains(&f.as_str()))
+            .collect();
+        Ok(Self {
+            session: None,
+            server: Some(server),
+            protocol_version: ADB_VERSION,
+            max_payload: 1024 * 1024,
+            device_banner: format!("device::serial={serial}"),
+            features,
+            peer_description: format!("ADB Server {address} / {serial}"),
+        })
     }
 }
 

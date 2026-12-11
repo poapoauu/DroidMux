@@ -2,6 +2,8 @@
 
 mod client;
 mod error;
+mod native_stream;
+pub mod server;
 mod session;
 mod stream;
 
