@@ -5,11 +5,13 @@ use std::{
 };
 
 use adb_client::{AdbClient, AdbStream};
-use adb_shell::{ShellOptions, ShellSession, open_shell};
-use adb_sync::{TransferOptions, push_bytes_with_options};
+use adb_shell::open_shell;
 use bytes::Bytes;
 use image::{ExtendedColorType, codecs::jpeg::JpegEncoder};
-use tokio::{task::spawn_blocking, time::sleep};
+use tokio::{
+    task::spawn_blocking,
+    time::{Instant, sleep, timeout, timeout_at},
+};
 
 #[cfg(feature = "decoder-openh264")]
 use crate::OpenH264Decoder;
@@ -17,11 +19,11 @@ use crate::{
     DecodedPixelFormat, MirrorDecoder, MirrorError, MirrorPipelineStats, VideoCodec,
     pipeline::{VideoPipeline, VideoStreamReader},
     protocol::{TouchAction, encode_key, encode_touch},
+    server_cache::{ensure_server, server_path, shell_options},
+    startup::{STARTUP_TIMEOUT, ScreenServer},
 };
 
 const SCRCPY_VERSION: &str = "4.1";
-const SERVER_BYTES: &[u8] = include_bytes!("../resources/scrcpy-server-v4.1");
-const SOCKET_ATTEMPTS: usize = 300;
 const SOCKET_RETRY_DELAY: Duration = Duration::from_millis(50);
 static NEXT_SCID: LazyLock<AtomicU32> =
     LazyLock::new(|| AtomicU32::new(rand::random::<u32>() & 0x7fff_ffff));
@@ -164,7 +166,7 @@ pub struct MirrorSession {
     pipeline: VideoPipeline,
     video_stream: AdbStream,
     control_stream: AdbStream,
-    server: ShellSession,
+    server: ScreenServer,
     preview_quality: u8,
     touch_move_in_flight: AtomicBool,
     stopped: AtomicBool,
@@ -208,54 +210,67 @@ impl MirrorSession {
                 options.video_codec.scrcpy_name()
             )));
         }
-        let transfer_options = TransferOptions {
-            file_mode: 0o644,
-            ..TransferOptions::default()
-        };
+        ensure_server(client).await?;
         let scid = next_scid();
-        let server_path = device_server_path(scid);
-        push_bytes_with_options(
-            client,
-            SERVER_BYTES,
-            &server_path,
-            &transfer_options,
-            |_| {},
-        )
-        .await?;
 
         let command = server_command(scid, options);
-        let shell_options = if client.supports_feature("shell_v2") {
-            ShellOptions::default()
-        } else {
-            ShellOptions::legacy()
-        };
-        let server = open_shell(client, &command, shell_options).await?;
+        let shell_options = shell_options(client);
+        let started = Instant::now();
+        let server = timeout_at(
+            started + STARTUP_TIMEOUT,
+            open_shell(client, &command, shell_options),
+        )
+        .await
+        .map_err(|_| MirrorError::Startup("stage=launch, startup deadline exceeded".to_owned()))?
+        .map_err(|error| {
+            MirrorError::Startup(format!(
+                "stage=launch, elapsed_ms={}: {error}",
+                started.elapsed().as_millis()
+            ))
+        })?;
+        let server = ScreenServer::new(server);
         let socket_name = format!("localabstract:scrcpy_{scid:08x}");
 
-        let video_stream = match open_server_socket(client, &socket_name).await {
+        let video_stream = match server
+            .stage(
+                "video socket",
+                started,
+                open_server_socket(client, &socket_name, &server),
+            )
+            .await
+        {
             Ok(stream) => stream,
             Err(error) => {
-                let error = startup_error_with_output(error, &server).await;
                 let _ = server.cancel().await;
                 return Err(error);
             }
         };
-        let control_stream = match open_server_socket(client, &socket_name).await {
+        let control_stream = match server
+            .stage(
+                "control socket",
+                started,
+                open_server_socket(client, &socket_name, &server),
+            )
+            .await
+        {
             Ok(stream) => stream,
             Err(error) => {
-                let error = startup_error_with_output(error, &server).await;
-                let _ = video_stream.close().await;
-                let _ = server.cancel().await;
+                cleanup_startup(&server, Some(&video_stream), None).await;
                 return Err(error);
             }
         };
 
-        let video = match VideoStreamReader::open(video_stream.clone(), options.video_codec).await {
+        let video = match server
+            .stage(
+                "video header",
+                started,
+                VideoStreamReader::open(video_stream.clone(), options.video_codec),
+            )
+            .await
+        {
             Ok(reader) => reader,
             Err(error) => {
-                let _ = control_stream.close().await;
-                let _ = video_stream.close().await;
-                let _ = server.cancel().await;
+                cleanup_startup(&server, Some(&video_stream), Some(&control_stream)).await;
                 return Err(error);
             }
         };
@@ -263,9 +278,7 @@ impl MirrorSession {
         let pipeline = match VideoPipeline::start(video, decoder) {
             Ok(pipeline) => pipeline,
             Err(error) => {
-                let _ = control_stream.close().await;
-                let _ = video_stream.close().await;
-                let _ = server.cancel().await;
+                cleanup_startup(&server, Some(&video_stream), Some(&control_stream)).await;
                 return Err(error);
             }
         };
@@ -436,7 +449,7 @@ impl MirrorSession {
         let video_result = self.video_stream.close().await.map_err(MirrorError::from);
         let pipeline_result = self.pipeline.stop().await;
         let control_result = self.control_stream.close().await.map_err(MirrorError::from);
-        let server_result = self.server.cancel().await.map_err(MirrorError::from);
+        let server_result = self.server.cancel().await;
         video_result?;
         pipeline_result?;
         control_result?;
@@ -521,46 +534,10 @@ fn next_scid() -> u32 {
     NEXT_SCID.fetch_add(1, Ordering::Relaxed) & 0x7fff_ffff
 }
 
-fn device_server_path(scid: u32) -> String {
-    format!("/data/local/tmp/droidmux-scrcpy-server-v{SCRCPY_VERSION}-{scid:08x}.jar")
-}
-
-async fn startup_error_with_output(error: MirrorError, server: &ShellSession) -> MirrorError {
-    let (stdout, stderr) = tokio::join!(server_output(server, false), server_output(server, true));
-    let detail = format!("{stdout}{stderr}");
-    if detail.trim().is_empty() {
-        error
-    } else {
-        MirrorError::Startup(format!("{error}; server: {}", detail.trim()))
-    }
-}
-
-async fn server_output(server: &ShellSession, stderr: bool) -> String {
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
-    let mut output = Vec::new();
-    loop {
-        let read = async {
-            if stderr {
-                server.read_stderr().await
-            } else {
-                server.read_stdout().await
-            }
-        };
-        let Ok(Some(bytes)) = tokio::time::timeout_at(deadline, read).await else {
-            break;
-        };
-        output.extend_from_slice(&bytes[..bytes.len().min(2048 - output.len())]);
-        if output.len() == 2048 {
-            break;
-        }
-    }
-    String::from_utf8_lossy(&output).into_owned()
-}
-
 fn server_command(scid: u32, options: MirrorOptions) -> String {
-    let server_path = device_server_path(scid);
+    let server_path = server_path();
     format!(
-        "CLASSPATH={server_path} app_process / com.genymobile.scrcpy.Server {SCRCPY_VERSION} scid={scid:08x} log_level=warn audio=false video_codec={} display_id={} max_size={} max_fps={} video_bit_rate={} tunnel_forward=true send_dummy_byte=false cleanup=true",
+        "DROIDMUX_PRESERVE_SERVER=1 CLASSPATH={server_path} app_process / com.genymobile.scrcpy.Server {SCRCPY_VERSION} scid={scid:08x} log_level=info audio=false video_codec={} display_id={} max_size={} max_fps={} video_bit_rate={} tunnel_forward=true send_dummy_byte=false cleanup=true",
         options.video_codec.scrcpy_name(),
         options.display_id,
         options.max_size,
@@ -569,18 +546,31 @@ fn server_command(scid: u32, options: MirrorOptions) -> String {
     )
 }
 
-async fn open_server_socket(client: &AdbClient, service: &str) -> Result<AdbStream, MirrorError> {
-    let mut last_error = None;
-    for _ in 0..SOCKET_ATTEMPTS {
+async fn cleanup_startup(
+    server: &ScreenServer,
+    video: Option<&AdbStream>,
+    control: Option<&AdbStream>,
+) {
+    async fn close(stream: Option<&AdbStream>) {
+        if let Some(stream) = stream {
+            let _ = timeout(Duration::from_secs(2), stream.close()).await;
+        }
+    }
+    let _ = tokio::join!(server.cancel(), close(video), close(control));
+}
+
+async fn open_server_socket(
+    client: &AdbClient,
+    service: &str,
+    server: &ScreenServer,
+) -> Result<AdbStream, MirrorError> {
+    loop {
         match client.open_service(service).await {
             Ok(stream) => return Ok(stream),
-            Err(error) => last_error = Some(error.to_string()),
+            Err(error) => server.record_socket_error(&error),
         }
         sleep(SOCKET_RETRY_DELAY).await;
     }
-    Err(MirrorError::Startup(last_error.unwrap_or_else(|| {
-        "Android local socket was not created".to_owned()
-    })))
 }
 
 #[cfg(test)]
@@ -597,18 +587,23 @@ mod tests {
         assert!(command.contains("display_id=0"));
         assert!(command.contains("tunnel_forward=true"));
         assert!(!command.contains('\n'));
-        assert!(
-            command.contains("CLASSPATH=/data/local/tmp/droidmux-scrcpy-server-v4.1-1234abcd.jar")
-        );
+        assert!(command.contains(&format!("CLASSPATH={}", server_path())));
+        assert!(command.contains("DROIDMUX_PRESERVE_SERVER=1"));
+        assert!(command.contains("cleanup=true"));
     }
 
     #[test]
-    fn server_instances_have_distinct_cleanup_paths_and_socket_ids() {
+    fn server_instances_share_cache_but_have_distinct_socket_ids() {
         let first = next_scid();
         let second = next_scid();
         assert_ne!(first, second);
         assert!(i32::try_from(first).is_ok() && i32::try_from(second).is_ok());
-        assert_ne!(device_server_path(first), device_server_path(second));
+        assert!(server_command(first, MirrorOptions::default()).contains(server_path()));
+        assert!(server_command(second, MirrorOptions::default()).contains(server_path()));
+        assert_ne!(
+            server_command(first, MirrorOptions::default()),
+            server_command(second, MirrorOptions::default())
+        );
     }
 
     #[test]

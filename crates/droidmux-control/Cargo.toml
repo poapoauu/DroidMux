@@ -23,6 +23,7 @@ adb-shell.workspace = true
 adb-sync.workspace = true
 bytes.workspace = true
 rand.workspace = true
+sha2.workspace = true
 image.workspace = true
 openh264 = { workspace = true, optional = true }
 ffmpeg-next = { workspace = true, optional = true }

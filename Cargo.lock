@@ -363,6 +363,7 @@ dependencies = [
  "image",
  "openh264",
  "rand",
+ "sha2",
  "thiserror",
  "tokio",
 ]
